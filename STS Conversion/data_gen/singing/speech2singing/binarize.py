@@ -4,7 +4,7 @@ import sys
 
 from data_gen.tts.base_binarizer import BaseBinarizer, BinarizationError
 import re
-from copy import deepcopy
+from data_gen.singing.splits import split_train_test_set
 import logging
 from utils.hparams import hparams, set_hparams
 
@@ -20,14 +20,6 @@ from utils.indexed_datasets import IndexedDatasetBuilder
 from vocoders.base_vocoder import get_vocoder_cls
 import pandas as pd
 import parselmouth
-
-def split_train_test_set(item_names):
-    item_names = deepcopy(item_names)
-    test_item_names = [x for x in item_names if any([ts in x for ts in hparams['test_prefixes']])]
-    train_item_names = [x for x in item_names if x not in set(test_item_names)]
-    logging.info("train {}".format(len(train_item_names)))
-    logging.info("test {}".format(len(test_item_names)))
-    return train_item_names, test_item_names
 
 class Speech2SingingBinarizer(BaseBinarizer):
     def __init__(self, processed_data_dir=None):
@@ -96,7 +88,8 @@ class Speech2SingingBinarizer(BaseBinarizer):
         if self.binarization_args['shuffle']:
             random.seed(1234)
             random.shuffle(self.item_names)
-        self._train_item_names, self._test_item_names = split_train_test_set(self.item_names)
+        self._train_item_names, self._test_item_names, self._valid_item_names = split_train_test_set(
+            self.item_names, hparams)
 
         if self.binarization_args.get('with_bpe', False):
             self.make_bpe()
@@ -107,6 +100,10 @@ class Speech2SingingBinarizer(BaseBinarizer):
 
     @property
     def valid_item_names(self):
+        return self._valid_item_names
+
+    @property
+    def test_item_names(self):
         return self._test_item_names
 
     def meta_data(self, prefix):

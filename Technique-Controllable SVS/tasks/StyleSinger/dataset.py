@@ -102,7 +102,7 @@ class BaseSingerdataset(BaseSpeechDataset):
         item = self._get_item(index)
         hparams = self.hparams
         mel = sample['mel']
-        mel2ph_len = sum((item["mel2ph"] > 0).astype(np.int))
+        mel2ph_len = np.count_nonzero(np.asarray(item["mel2ph"]) > 0)
         T = min(mel.shape[0], mel2ph_len, len(item["f0"]))
         sample['mel'] = mel[:T]
         ph_token = sample['txt_token']

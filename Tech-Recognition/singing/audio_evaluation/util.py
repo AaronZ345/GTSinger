@@ -89,6 +89,12 @@ def compute_rms_dist(x1, x2):
     return (l2_dist / x1.size(1)).pow(0.5)
 
 
+def compute_mcd(x1, x2):
+    if x1.size(-1) < 2 or x1.size(-1) != x2.size(-1):
+        raise ValueError("Expected aligned MFCC dimensions including c0")
+    return torch.cdist(x1[:, 1:], x2[:, 1:], p=2) * (10 * np.sqrt(2) / np.log(10))
+
+
 def get_divisor(pathmap, normalize_type):
     if normalize_type is None:
         return 1
@@ -136,16 +142,6 @@ def batch_compute_distortion(y1, y2, sr, feat_fn, dist_fn, normalize_type):
 
 
 def batch_mel_cepstral_distortion(y1, y2, sr, normalize_type="path", mfcc_fn=None):
-    """
-    https://arxiv.org/pdf/2011.03568.pdf
-    The root mean squared error computed on 13-dimensional MFCC using DTW for
-    alignment. MFCC features are computed from an 80-channel log-mel
-    spectrogram using a 50ms Hann window and hop of 12.5ms.
-    y1: list of waveforms
-    y2: list of waveforms
-    sr: sampling rate
-    """
-
     try:
         import torchaudio
     except ImportError:
@@ -168,7 +164,7 @@ def batch_mel_cepstral_distortion(y1, y2, sr, normalize_type="path", mfcc_fn=Non
         y2,
         sr,
         lambda y: mfcc_fn(y).transpose(-1, -2),
-        compute_rms_dist,
+        compute_mcd,
         normalize_type,
     )
 

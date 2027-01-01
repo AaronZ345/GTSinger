@@ -1,21 +1,10 @@
 from data_gen.tts.base_binarizer import BaseBinarizer
 import re
-from copy import deepcopy
-import logging
-from data_gen.tts.binarizer_zh import ZhBinarizer
+from data_gen.singing.splits import split_train_test_set
 from utils.hparams import hparams
 
 
-def split_train_test_set(item_names):
-    item_names = deepcopy(item_names)
-    test_item_names = [x for x in item_names if any([ts in x for ts in hparams['test_prefixes']])]
-    train_item_names = [x for x in item_names if x not in set(test_item_names)]
-    logging.info("train {}".format(len(train_item_names)))
-    logging.info("test {}".format(len(test_item_names)))
-    return train_item_names, test_item_names
-
-
-class SingingBinarizer(ZhBinarizer, BaseBinarizer):
+class SingingBinarizer(BaseBinarizer):
     def __init__(self):
         super(SingingBinarizer, self).__init__()
         new_item_names = []
@@ -28,7 +17,8 @@ class SingingBinarizer(ZhBinarizer, BaseBinarizer):
                     break
         print(n_utt_ds)
         self.item_names = new_item_names
-        self._train_item_names, self._test_item_names = split_train_test_set(self.item_names)
+        self._train_item_names, self._test_item_names, self._valid_item_names = split_train_test_set(
+            self.item_names, hparams)
 
     @property
     def train_item_names(self):
@@ -36,6 +26,10 @@ class SingingBinarizer(ZhBinarizer, BaseBinarizer):
 
     @property
     def valid_item_names(self):
+        return self._valid_item_names
+
+    @property
+    def test_item_names(self):
         return self._test_item_names
 
 
