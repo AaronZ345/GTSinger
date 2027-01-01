@@ -309,16 +309,9 @@ class TETask(SpeechBaseTask):
             tech_probs = torch.sigmoid(model_out['tech_logits'])
             tech_pred = model_out['tech_pred']
             threshold = hparams.get('tech_threshold', 0.8)
-            mask = sample['tech_mask']
-            gt = techs[mask]
-            probs = tech_probs[mask]
             tech_names = ['breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
-            names = [('tech', probs, gt)] + [(name, probs[:, i], gt[:, i]) for i, name in enumerate(tech_names)]
-            for name, pred, target in names:
-                scores = self._test_metrics(pred, target, threshold)
-                for short, metric in [('p', 'precision'), ('r', 'recall'), ('f', 'f1'), ('a', 'accuracy'), ('auroc', 'auroc')]:
-                    if not np.isnan(scores[metric]):
-                        outputs['losses'][f'{name}_{short}'] = scores[metric]
+            outputs['metric_stats'] = self._validation_metric_stats(
+                tech_probs, techs, sample['tech_mask'], threshold)
 
             if batch_idx < hparams['num_valid_plots']:
                 n = int(sample['ph_counts'][0])
@@ -337,9 +330,47 @@ class TETask(SpeechBaseTask):
         outputs = tensors_to_scalars(outputs)
         return outputs
 
+    @classmethod
+    def _validation_metric_stats(cls, probs, targets, mask, threshold):
+        tech_names = ['breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
+        stats = {}
+        for pred, target, valid in zip(probs, targets, mask):
+            pred, target = pred[valid], target[valid]
+            if target.numel() == 0:
+                continue
+            names = [('tech', pred, target)] + [
+                (name, pred[:, i], target[:, i]) for i, name in enumerate(tech_names)]
+            for name, p, t in names:
+                scores = cls._test_metrics(p, t, threshold)
+                for short, metric in [('p', 'precision'), ('r', 'recall'), ('f', 'f1'),
+                                      ('a', 'accuracy'), ('auroc', 'auroc')]:
+                    score = scores[metric]
+                    if not np.isnan(score):
+                        value = stats.setdefault(f'{name}_{short}', [0.0, 0])
+                        value[0] += score
+                        value[1] += 1
+        return stats
+
     def validation_end(self, outputs):
-        # torch.cuda.empty_cache()
-        return super(TETask, self).validation_end(outputs)
+        names = ['tech', 'breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
+        keys = [f'{name}_{metric}' for name in names for metric in ('p', 'r', 'f', 'a', 'auroc')]
+        totals = {key: [0.0, 0] for key in keys}
+        for output in outputs:
+            if not output:
+                continue
+            for key, (score_sum, count) in output.get('metric_stats', {}).items():
+                totals[key][0] += score_sum
+                totals[key][1] += count
+        if dist.is_available() and dist.is_initialized():
+            tensor = torch.tensor([totals[key] for key in keys], dtype=torch.float64,
+                                  device=next(self.parameters()).device)
+            dist.all_reduce(tensor)
+            totals = dict(zip(keys, tensor.cpu().tolist()))
+        result = super(TETask, self).validation_end(outputs)
+        for key, (score_sum, count) in totals.items():
+            if count:
+                result['tb_log'][f'val/{key}'] = round(score_sum / count, 4)
+        return result
 
     def save_valid_result(self, sample, batch_idx, model_out):
         pass
