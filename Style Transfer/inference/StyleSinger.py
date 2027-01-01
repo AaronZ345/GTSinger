@@ -38,6 +38,7 @@ class StyleSingerInfer:
         load_ckpt(model, hparams['exp_name'], 'model',strict=False)
         return model
 
+    @torch.no_grad()
     def forward_model(self, inp):
         sample = self.input_to_batch(inp)
         spk_embed = sample.get('spk_embed') if not hparams['use_spk_id'] else sample.get('spk_id')
@@ -51,8 +52,8 @@ class StyleSingerInfer:
         model_out = self.model(sample['txt_tokens'], spk_embed=spk_embed, emo_embed=emo_embed, ref_mels=ref_mels, ref_f0=ref_f0,
                                 global_steps=20000, infer=True, note=notes, note_dur=note_durs, note_type=note_types)
     
-        f0_pred=model_out['f0_denorm'].cpu().numpy()
-        mel_pred = model_out["mel_out"].cpu()
+        f0_pred = model_out['f0_denorm'][0].cpu().numpy() if model_out.get('f0_denorm') is not None else None
+        mel_pred = model_out["mel_out"][0].cpu().numpy()
         mel_pred_mask = np.abs(mel_pred).sum(-1) > 0
         mel_pred = mel_pred[mel_pred_mask]
         mel_pred = np.clip(mel_pred, hparams['mel_vmin'], hparams['mel_vmax'])
@@ -97,7 +98,7 @@ class StyleSingerInfer:
 
         # processed ref audio
         ref_audio = inp['ref_audio']
-        voice_encoder = VoiceEncoder().cuda()
+        voice_encoder = VoiceEncoder(device=self.device)
         EmotionEncoder.load_model(self.hparams['emotion_encoder_path'])
         wav, mel = self.process_audio(ref_audio)
         inp['mel']=mel
@@ -151,7 +152,7 @@ class StyleSingerInfer:
         note_type = torch.LongTensor(item['note_type'])[None, :].to(self.device)
         f0, uv = norm_interp_f0(item["f0"], hparams)
         uv = torch.FloatTensor(uv).to(self.device)
-        f0 = torch.FloatTensor(f0).to(self.device)
+        f0 = torch.FloatTensor(f0)[None, :].to(self.device)
 
         batch = {
             'item_name': item_names,

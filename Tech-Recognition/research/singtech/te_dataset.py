@@ -29,6 +29,20 @@ def add_plain_noise(x, type_and_std=None, random_std=True, x_min=None, x_max=Non
         x = x.clamp(min=x_min, max=x_max)
     return x
 
+def visible_phone_alignment(mel2ph):
+    mel2ph = np.asarray(mel2ph)
+    frame_mask = mel2ph > 0
+    frames = np.flatnonzero(frame_mask)
+    ids = mel2ph[frames]
+    starts = np.r_[True, ids[1:] != ids[:-1]] if len(ids) else np.array([], dtype=bool)
+    phone_ids = ids[starts]
+    if len(phone_ids) > 1 and np.any(np.diff(phone_ids) <= 0):
+        raise ValueError("Non-monotonic phoneme alignment")
+    boundaries = np.zeros(len(mel2ph), dtype=np.int64)
+    boundaries[frames[starts][1:]] = 1
+    return phone_ids, boundaries, frame_mask
+
+
 class TEDataset(BaseSpeechDataset):
     def __init__(self, prefix, shuffle=False, items=None, data_dir=None):
         super(TEDataset, self).__init__(prefix, shuffle, items, data_dir)
@@ -41,6 +55,8 @@ class TEDataset(BaseSpeechDataset):
             self.noise_snr = (float(l), float(r))
         else:
             self.noise_snr = float(noise_snr)
+        if items is None:
+            original_sizes = np.load(f'{self.data_dir}/{self.prefix}_lengths.npy')
         if items is None and self.avail_idxs is not None:
             ds_names_selected = None
             if prefix in ['train', 'valid'] and self.hparams.get('ds_names_in_training', '') != '':
@@ -58,7 +74,7 @@ class TEDataset(BaseSpeechDataset):
                     if item.get('ds_name', '') in ds_names_selected:
                         avail_idxs.append(self.avail_idxs[idx])
                 print(f'| Chose [{len(avail_idxs)}] samples belonging to the desired datasets from '
-                      f'[{len(self.avail_idxs)}] original samples. ({len(avail_idxs) / len(self.avail_idxs) * 100:.2f}%)')
+                      f'[{len(self.avail_idxs)}] original samples. ({len(avail_idxs) / max(len(self.avail_idxs), 1) * 100:.2f}%)')
                 self.avail_idxs = avail_idxs
         if items is None and prefix == 'train' and self.hparams.get('dataset_downsample_rate', 1.0) < 1.0 \
                 and self.avail_idxs is not None:
@@ -69,12 +85,11 @@ class TEDataset(BaseSpeechDataset):
             print(f'| Downsamping training set with ratio [{ratio * 100:.2f}%], '
                   f'[{tgt_len}] samples of [{orig_len}] samples are selected.')
         if items is None:
-            self.sizes = [self.sizes[i] for i in self.avail_idxs]
+            self.sizes = [original_sizes[i] for i in self.avail_idxs]
 
         # 正负扩大采样 (直接在getitem里的最开始搞就可以)
         self.apply_neg_sampling = self.hparams.get('apply_neg_sampling', False) and self.prefix == 'train'
-        if self.apply_neg_sampling:
-            print('| Applying negative sampling.')
+        if self.apply_neg_sampling or (prefix == 'train' and self.hparams.get('apply_weighted_sampler', True)):
             self.make_negative_pools()
 
     def get_label(self, index):
@@ -88,7 +103,7 @@ class TEDataset(BaseSpeechDataset):
         self.item_name2tech_id = {}
         self.parallel_dict = {}
         self.id2label = {}
-        temp_ds = IndexedDataset(f'{self.data_dir}/{self.prefix}')
+        temp_ds = self.indexed_ds if self.indexed_ds is not None else IndexedDataset(f'{self.data_dir}/{self.prefix}')
         print(f'| Iterating training sets to build negative sampling pools')
         for idx in tqdm(range(len(self)), total=len(self)):
             item = temp_ds[self.avail_idxs[idx]]
@@ -101,7 +116,7 @@ class TEDataset(BaseSpeechDataset):
             class_name = '#'.join([spk, tech_group, song_name])
             self.id2label[idx] = techgroup2lbl[tech_group]
             item_name2class_name[item_name] = class_name
-            is_neg = 'Control_Group' in item_name
+            is_neg = tech_name == 'Control_Group'
             if class_name not in self.parallel_dict:
                 if is_neg:
                     self.parallel_dict[class_name] = {'pos': [], 'neg': [(idx, frames)]}
@@ -128,7 +143,7 @@ class TEDataset(BaseSpeechDataset):
         for item_name in item_names:
             idx = item_name2idx[item_name]
             class_name = item_name2class_name[item_name]
-            if idx in self.parallel_dict[class_name]['pos']:
+            if any(idx == pos_idx for pos_idx, _ in self.parallel_dict[class_name]['pos']):
                 self.idx2negative_idxs[idx] = self.parallel_dict[class_name]['neg']
             else:
                 self.idx2negative_idxs[idx] = self.parallel_dict[class_name]['pos']
@@ -218,61 +233,55 @@ class TEDataset(BaseSpeechDataset):
             assert len(mel) == self.sizes[index], (len(mel), self.sizes[index], index)
         max_frames = hparams['max_frames']
 
-        mel2ph = item['mel2ph']
-        if self.apply_neg_sampling and other_item is not None and self.prefix == 'train':
-            if mel2ph[-1] == 0:
-                for i in range(len(mel2ph)-1, 0, -1):
-                    if mel2ph[i] > 0:
-                        mel2ph[i:] = mel2ph[i]  # eliminate rear 0s
-                        break
-            last_idx = mel2ph[-1]
-            other_mel2ph = other_item['mel2ph']
-            other_mel2ph[other_mel2ph > 0] = other_mel2ph[other_mel2ph > 0] + last_idx
+        mel2ph = np.asarray(item['mel2ph']).copy()
+        paired = self.apply_neg_sampling and other_item is not None and self.prefix == 'train'
+        if paired:
+            other_mel2ph = np.asarray(other_item['mel2ph']).copy()
+            offset = len(item['mix_tech'])
+            other_mel2ph[other_mel2ph > 0] += offset
             mel2ph = np.concatenate((mel2ph, other_mel2ph))
 
-        mel2ph_len = sum((mel2ph > 0).astype(int))
-        if self.apply_neg_sampling and other_item is not None and self.prefix == 'train':
-            T = min(item['len'] + other_item['len'], mel2ph_len, len(item['f0']) + len(other_item['f0']))
-        else:
-            T = min(item['len'], mel2ph_len, len(item['f0']))
-        real_len = T
-        T = math.ceil(min(T, max_frames) / hparams['frames_multiple']) * hparams['frames_multiple']
+        audio_length = item['len'] + (other_item['len'] if paired else 0)
+        f0_length = len(item['f0']) + (len(other_item['f0']) if paired else 0)
+        real_len = min(audio_length, f0_length, len(mel2ph), len(mel), max_frames)
+        phone_ids, boundaries, frame_mask = visible_phone_alignment(mel2ph[:real_len])
+        if not len(phone_ids):
+            raise ValueError(f"No aligned phonemes: {item['item_name']}")
+        real_len = int(np.flatnonzero(frame_mask)[-1]) + 1
+        T = math.ceil(real_len / hparams['frames_multiple']) * hparams['frames_multiple']
 
-        spec = torch.Tensor(mel)[:max_frames]
-        spec = pad_or_cut_xd(spec, T, dim=0)
+        spec = pad_or_cut_xd(torch.Tensor(mel[:real_len]), T, dim=0)
         if 5 < hparams.get('use_mel_bins', hparams['audio_num_mel_bins']) < hparams['audio_num_mel_bins']:
             spec = spec[:, :hparams.get('use_mel_bins', 80)]
+        ph = item.get('ph', "")
+        if isinstance(ph, str):
+            ph = ph.split()
+        if len(ph) and not paired:
+            ph = [ph[i - 1] for i in phone_ids]
         sample = {
             "id": index,
             "item_name": item['item_name'],
-            "ph": item.get('ph', ""),
+            "ph": ph,
             "mel": spec,
-            "mel_nonpadding": spec.abs().sum(-1) > 0,
+            "mel_nonpadding": pad_or_cut_xd(torch.FloatTensor(frame_mask[:real_len]), T, 0),
+            "ph_count": len(phone_ids),
+            "frame_count": real_len,
         }
-        if self.apply_neg_sampling and other_item is not None and self.prefix == 'train':
+        if paired:
             sample['item_name'] = (item['item_name'], other_item['item_name'])
         if noise_added and self.prefix in ['train', 'valid']:
             noisy_mel = add_plain_noise(sample['mel'], type_and_std=hparams.get('mel_add_noise', 'none'))
             sample['mel'] = torch.clamp(noisy_mel, hparams['mel_vmin'], hparams['mel_vmax'])
-        sample['mel2ph'] = mel2ph = pad_or_cut_xd(torch.LongTensor(mel2ph), T, 0)
-        # sample["mel2word"] = mel2word = pad_or_cut_xd(torch.LongTensor(item.get("mel2word")), T, 0)
-        sample['mel_nonpadding'] = pad_or_cut_xd(sample['mel_nonpadding'].float(), T, 0)
-
-        ph_bd = torch.zeros_like(mel2ph)
-        for idx in range(1, T):
-            if mel2ph[idx] == 0:
-                break
-            if mel2ph[idx] != mel2ph[idx-1]:
-                ph_bd[idx] = 1
-        sample['ph_bd'] = ph_bd.long()
+        sample['mel2ph'] = pad_or_cut_xd(torch.LongTensor(mel2ph[:real_len]), T, 0)
+        sample['ph_bd'] = pad_or_cut_xd(torch.LongTensor(boundaries[:real_len]), T, 0)
 
         if hparams['use_pitch_embed']:
             assert 'f0' in item
             if self.apply_neg_sampling and other_item is not None and self.prefix == 'train':
                 f0 = np.concatenate((item['f0'], other_item['f0']))
-                f0, uv = norm_interp_f0(f0[:T])
+                f0, uv = norm_interp_f0(f0[:real_len])
             else:
-                f0, uv = norm_interp_f0(item["f0"][:T])
+                f0, uv = norm_interp_f0(item["f0"][:real_len])
             # 给 f0 加噪
             if noise_added and self.prefix in ['train', 'valid']:
                 f0 = torch.FloatTensor(f0)
@@ -341,7 +350,7 @@ class TEDataset(BaseSpeechDataset):
                 glissando_tech = torch.LongTensor(item['glissando_tech'])
                 
             tech_matrix = torch.stack((breathe_tech, pharyngeal_tech, vibrato_tech, glissando_tech, mix_tech, falsetto_tech), dim=1)
-            sample['tech'] = tech_matrix    # [T, C]
+            sample['tech'] = tech_matrix[torch.LongTensor(phone_ids - 1)]
         else:
             sample['tech'] = None
 
@@ -373,7 +382,9 @@ class TEDataset(BaseSpeechDataset):
             'ph': ph,
             'mels': mels,
             'mel_lengths': mel_lengths,
-            'mel_nonpadding': mel_nonpadding
+            'mel_nonpadding': mel_nonpadding,
+            'ph_counts': torch.LongTensor([s['ph_count'] for s in samples]),
+            'frame_counts': torch.LongTensor([s['frame_count'] for s in samples]),
         }
 
         if hparams['use_spk_embed']:
@@ -399,6 +410,7 @@ class TEDataset(BaseSpeechDataset):
 
         if hparams.get('have_tech_gt', True):
             batch['techs'] = collate_1d_or_2d([s['tech'] for s in samples], 0)
+            batch['tech_mask'] = torch.arange(batch['techs'].shape[1])[None, :] < batch['ph_counts'][:, None]
             batch['tech_ids'] = [s['tech_id'] for s in samples] if 'tech_id' in samples[0] else None
 
         batch['breathiness'] = collate_1d_or_2d([s['breathiness'] for s in samples], 0) if 'breathiness' in samples[0] else None

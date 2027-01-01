@@ -18,6 +18,8 @@ rmvpe = None
 
 def extract(wav_fns: list, id_and_sizes=None, ckpt=None, sr=24000, hop_size=128, bsz=128, max_tokens=100000,
              fmax=900, fmin=50, device='cuda'):
+    if not wav_fns:
+        return []
     assert ckpt is not None
     global rmvpe
     if rmvpe is None:

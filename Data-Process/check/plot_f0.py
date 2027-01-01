@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
 import numpy as np
 # import pyworld as pw
 import json
@@ -10,7 +13,7 @@ import struct
 import webrtcvad
 from scipy.ndimage import binary_dilation
 import argparse
-import data_process.utils.plot as plot
+import plot
 
 
 def process_wav(hparams,wav_path):

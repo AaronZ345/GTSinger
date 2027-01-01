@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
 import argparse
 import json
 from collections import OrderedDict
@@ -7,7 +10,7 @@ import os
 import audio
 import librosa
 import glob
-import data_process.utils.seg as seg
+import seg
 
 
 # process the segementation of textgrid
