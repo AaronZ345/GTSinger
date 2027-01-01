@@ -323,7 +323,8 @@ class TETask(SpeechBaseTask):
                 threshold = hparams.get('tech_threshold', 0.8)
 
                 if torch.sum(techs) > 0:
-                    outputs['losses']['tech_auroc'] = binary_auroc(tech_logits, techs, threshold)
+                    if torch.any(techs == 0):
+                        outputs['losses']['tech_auroc'] = binary_auroc(tech_logits, techs)
                     outputs['losses']['tech_p'] = binary_precision(tech_logits, techs, threshold)
                     outputs['losses']['tech_r'] = binary_recall(tech_logits, techs, threshold)
                     outputs['losses']['tech_f'] = binary_f1_score(tech_logits, techs, threshold)
@@ -332,7 +333,8 @@ class TETask(SpeechBaseTask):
                 tech_names = ['breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
                 for tech_idx, tech_name in enumerate(tech_names):
                     if torch.sum(techs[:, :, tech_idx]) > 0:
-                        outputs['losses'][f'{tech_name}_auroc'] = binary_auroc(tech_logits[:, :, tech_idx], techs[:, :, tech_idx], threshold)
+                        if torch.any(techs[:, :, tech_idx] == 0):
+                            outputs['losses'][f'{tech_name}_auroc'] = binary_auroc(tech_logits[:, :, tech_idx], techs[:, :, tech_idx])
                         outputs['losses'][f'{tech_name}_p'] = binary_precision(tech_logits[:, :, tech_idx], techs[:, :, tech_idx], threshold)
                         outputs['losses'][f'{tech_name}_r'] = binary_recall(tech_logits[:, :, tech_idx], techs[:, :, tech_idx], threshold)
                         outputs['losses'][f'{tech_name}_f'] = binary_f1_score(tech_logits[:, :, tech_idx], techs[:, :, tech_idx], threshold)
@@ -389,7 +391,8 @@ class TETask(SpeechBaseTask):
             scores['precision'] = float(binary_precision(logits, target, threshold))
             scores['recall'] = float(binary_recall(logits, target, threshold))
             scores['f1'] = float(binary_f1_score(logits, target, threshold))
-            scores['auroc'] = float(binary_auroc(logits, target, threshold))
+            if torch.any(target == 0):
+                scores['auroc'] = float(binary_auroc(logits, target))
         scores['accuracy'] = float(binary_accuracy(logits, target, threshold))
         return scores
 

@@ -250,20 +250,21 @@ class SingingBinarizer(BaseBinarizer):
 
     def split_train_test_set(self, item_names):
         def parse_selectors(prefixes):
-            if isinstance(prefixes, str):
+            if not isinstance(prefixes, (list, tuple)):
                 raise ValueError("Split selectors must be a list")
             selectors = []
             for prefix in prefixes:
-                if not isinstance(prefix, str) or not all(prefix.split('#')):
+                if not isinstance(prefix, str) or not prefix.rstrip('#').strip():
                     raise ValueError(f"Invalid split selector: {prefix!r}")
-                selectors.append(prefix.split('#'))
+                fields = prefix.rstrip('#').split('#')
+                if not all(fields):
+                    raise ValueError(f"Invalid split selector: {prefix!r}")
+                selectors.append(fields)
             return selectors
 
         def matches(item_name, selectors):
             fields = item_name.split('#')
-            return any(fields[i:i + len(selector)] == selector
-                       for selector in selectors
-                       for i in range(len(fields) - len(selector) + 1))
+            return any(fields[:len(selector)] == selector for selector in selectors)
 
         test_selectors = parse_selectors(hparams['test_prefixes'])
         valid_selectors = parse_selectors(hparams['valid_prefixes'])
