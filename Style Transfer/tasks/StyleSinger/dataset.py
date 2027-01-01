@@ -22,17 +22,17 @@ class BaseSpeechDataset(BaseDataset):
         self.indexed_ds = None
         if items is not None:
             self.indexed_ds = items
-            self.sizes = [1] * len(items)
+            self.sizes = [len(item['mel']) for item in items]
             self.avail_idxs = list(range(len(self.sizes)))
         else:
             self.sizes = np.load(f'{self.data_dir}/{self.prefix}_lengths.npy')
-            if prefix == 'test' and len(hparams['test_ids']) > 0:
-                self.avail_idxs = hparams['test_ids']
-            else:
-                self.avail_idxs = list(range(len(self.sizes)))
+            self.avail_idxs = list(range(len(self.sizes)))
             if prefix == 'train' and hparams['min_frames'] > 0:
                 self.avail_idxs = [x for x in self.avail_idxs if self.sizes[x] >= hparams['min_frames']]
-            self.sizes = [self.sizes[i] for i in self.avail_idxs]
+        self.full_sizes = self.sizes
+        if prefix == hparams.get('test_set_name', 'test') and hparams.get('test_ids'):
+            self.avail_idxs = list(hparams['test_ids'])
+        self.sizes = [self.full_sizes[i] for i in self.avail_idxs]
 
     def _get_item(self, index):
         if hasattr(self, 'avail_idxs') and self.avail_idxs is not None:
@@ -102,7 +102,7 @@ class BaseSingerdataset(BaseSpeechDataset):
         item = self._get_item(index)
         hparams = self.hparams
         mel = sample['mel']
-        mel2ph_len = sum((item["mel2ph"] > 0).astype(np.int))
+        mel2ph_len = np.count_nonzero(np.asarray(item["mel2ph"]) > 0)
         T = min(mel.shape[0], mel2ph_len, len(item["f0"]))
         sample['mel'] = mel[:T]
         ph_token = sample['txt_token']
@@ -151,6 +151,44 @@ class BaseSingerdataset(BaseSpeechDataset):
     
 
 class StyleSinger_dataset(BaseSingerdataset):
+    def __init__(self, prefix, shuffle=False, items=None, data_dir=None):
+        super().__init__(prefix, shuffle, items, data_dir)
+        self.references = {}
+        if prefix != self.hparams.get('test_set_name', 'test'):
+            return
+        self.reference_pool = BaseSingerdataset(prefix, items=items, data_dir=data_dir)
+        self.reference_pool.sizes = self.full_sizes
+        self.reference_pool.avail_idxs = range(len(self.full_sizes))
+        selected = set(self.avail_idxs)
+        groups, by_name, explicit = {}, {}, {}
+        for i in self.reference_pool.avail_idxs:
+            item = self.reference_pool._get_item(i)
+            name = item['item_name']
+            if name in by_name:
+                raise ValueError(f"Duplicate item: {name}")
+            by_name[name] = i
+            if item.get('ref_item_name'):
+                explicit[i] = item['ref_item_name']
+            singer = item.get('singer') or item.get('spk_id')
+            if singer is None:
+                fields = name.split('#')
+                if len(fields) < 2:
+                    raise ValueError(f"Missing singer: {name}")
+                singer = fields[1] if len(fields) >= 4 else fields[0]
+            groups.setdefault(singer, []).append(name)
+        for names in groups.values():
+            names.sort()
+            for j, name in enumerate(names):
+                i = by_name[name]
+                if i not in selected:
+                    continue
+                reference = explicit.get(i, names[j - 1])
+                if reference == name or reference not in by_name:
+                    raise ValueError(f"Invalid reference for {name}")
+                self.references[i] = by_name[reference]
+        if items is None:
+            self.reference_pool.indexed_ds = None
+
     def __getitem__(self, index):
         hparams=self.hparams
         sample = super(StyleSinger_dataset, self).__getitem__(index)
@@ -164,6 +202,18 @@ class StyleSinger_dataset(BaseSingerdataset):
             sample["emo_embed"] = torch.Tensor(item['emo_embed'])
         sample["spk_embed"] = torch.Tensor(item['spk_embed'])
 
+        if self.references:
+            ref_index = self.references[self.avail_idxs[index]]
+            ref = self.reference_pool[ref_index]
+            ref_item = self.reference_pool._get_item(ref_index)
+            sample['ref_mel'] = ref['mel']
+            sample['ref_f0'] = ref['f0']
+            sample['ref_name'] = ref['item_name']
+            sample['spk_embed'] = torch.Tensor(ref_item['spk_embed'])
+            if hparams['emo']:
+                sample['emo_embed'] = torch.Tensor(ref_item['emo_embed'])
+            if hparams['use_spk_id']:
+                sample['spk_id'] = int(ref_item['spk_id'])
         return sample
     
     def collater(self, samples):
@@ -177,6 +227,10 @@ class StyleSinger_dataset(BaseSingerdataset):
         batch["notes"], batch["note_durs"], batch["note_types"] = notes, note_durs, note_types
         spk_embed = torch.stack([s['spk_embed'] for s in samples])
         batch['spk_embed'] = spk_embed
+        if self.references:
+            batch['ref_mels'] = collate_1d_or_2d([s['ref_mel'] for s in samples], 0.0)
+            batch['ref_f0'] = collate_1d_or_2d([s['ref_f0'] for s in samples], 0.0)
+            batch['ref_name'] = [s['ref_name'] for s in samples]
         if hparams['emo']:
             emo_embed = torch.stack([s['emo_embed'] for s in samples])
             batch['emo_embed'] = emo_embed

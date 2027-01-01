@@ -99,6 +99,11 @@ class LocalStyleAdaptor(nn.Module):
         self.wavenet = WN(hidden_channels=80, gin_channels=80, kernel_size=3, dilation_rate=1, n_layers=4)
         self.padding_idx = padding_idx
         self.hidden_size = hidden_size
+        self.register_buffer('pitch_before_wn', torch.tensor(True))
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        state_dict.setdefault(prefix + 'pitch_before_wn', torch.tensor(False))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def forward(self, ref_mels, ref_f0=None, mel2ph=None, no_rq=False):
         """
@@ -106,21 +111,21 @@ class LocalStyleAdaptor(nn.Module):
         :param ref_mels: [B, T, 80]
         :return: [B, 1, H]
         """
-        padding_mask = ref_mels[:, :, 0].eq(self.padding_idx).data
-        ref_mels = self.wavenet(ref_mels.transpose(1, 2), x_mask=(~padding_mask).unsqueeze(1).repeat([1, 80, 1])).transpose(1, 2)
+        early = bool(self.pitch_before_wn)
+        mask = ref_mels.ne(self.padding_idx).any(dim=-1) if early else ref_mels[:, :, 0].ne(self.padding_idx)
+        if ref_f0 is not None:
+            if ref_f0.shape != mask.shape:
+                raise ValueError("Reference F0 and mel frames must align")
+            pitch = ref_f0.to(ref_mels).unsqueeze(-1)
+            if early:
+                ref_mels = ref_mels + pitch
+        if early:
+            ref_mels = ref_mels.masked_fill(~mask.unsqueeze(-1), 0)
+        ref_ph = self.wavenet(ref_mels.transpose(1, 2), x_mask=mask.unsqueeze(1)).transpose(1, 2)
+        if ref_f0 is not None and not early:
+            ref_ph = ref_ph + pitch
         if mel2ph is not None:
-            ref_ph, _ = group_hidden_by_segs(ref_mels, mel2ph, torch.max(mel2ph))
-            if ref_f0 is not None:
-                ref_f0 = ref_f0.unsqueeze(ref_f0.dim()).repeat([1, 1, 80])
-                ref_f0,_=group_hidden_by_segs(ref_f0, mel2ph, torch.max(mel2ph))
-                ref_ph+=ref_f0
-
-        else:
-            ref_ph = ref_mels
-            if ref_f0 is not None:
-                ref_f0 = ref_f0.unsqueeze(ref_f0.dim()).repeat([1, 1, 80])
-                ref_ph+=ref_f0
-        
+            ref_ph, _ = group_hidden_by_segs(ref_ph, mel2ph, torch.max(mel2ph))
         style = self.encoder(ref_ph)
         if no_rq:
             return style

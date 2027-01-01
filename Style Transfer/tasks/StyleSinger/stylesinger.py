@@ -169,9 +169,9 @@ class StyleSingerTask(FastSpeech2Task):
         else:
             emo_embed=None
         txt_tokens = sample['txt_tokens']
-        ref_f0=sample['f0']
+        ref_f0 = sample['ref_f0']
         mel2ph, uv, f0 = None, None, None
-        ref_mels = sample['mels']
+        ref_mels = sample['ref_mels']
         if hparams['use_gt_dur']:
             mel2ph = sample['mel2ph']
         if hparams['use_gt_f0']:
