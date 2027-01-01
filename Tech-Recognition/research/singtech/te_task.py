@@ -383,61 +383,58 @@ class TETask(SpeechBaseTask):
         return {}
 
     @staticmethod
+    def _test_metrics(logits, target, threshold):
+        scores = dict(precision=np.nan, recall=np.nan, f1=np.nan, accuracy=np.nan, auroc=np.nan)
+        if torch.sum(target) > 0:
+            scores['precision'] = float(binary_precision(logits, target, threshold))
+            scores['recall'] = float(binary_recall(logits, target, threshold))
+            scores['f1'] = float(binary_f1_score(logits, target, threshold))
+            scores['auroc'] = float(binary_auroc(logits, target, threshold))
+        scores['accuracy'] = float(binary_accuracy(logits, target, threshold))
+        return scores
+
+    @staticmethod
     def save_result(item_name, gen_dir, gt_f0=None, ph_bd=None, tech_gt=None, tech_probs=None, tech_pred=None,
                     tech_logits=None, threshold=0.8):
-        if torch.sum(tech_gt) > 0:
-            tech_auroc = binary_auroc(tech_logits, tech_gt, threshold)
-            tech_p = binary_precision(tech_logits, tech_gt, threshold)
-            tech_r = binary_recall(tech_logits, tech_gt, threshold)
-            tech_f = binary_f1_score(tech_logits, tech_gt, threshold)
-        else:
-            tech_auroc = np.nan
-            tech_p = np.nan
-            tech_r = np.nan
-            tech_f = np.nan
-        tech_a = binary_accuracy(tech_logits, tech_gt, threshold)
-        res = [tech_auroc, tech_p, tech_r, tech_f, tech_a]
+        res = {'overall': TETask._test_metrics(tech_logits, tech_gt, threshold)}
 
         tech_names = ['breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
         for tech_idx, tech_name in enumerate(tech_names):
-            if torch.sum(tech_gt[:, tech_idx]) > 0:
-                tech_auroc = binary_auroc(tech_logits[:, tech_idx], tech_gt[:, tech_idx], threshold)
-                tech_p = binary_precision(tech_logits[:, tech_idx], tech_gt[:, tech_idx], threshold)
-                tech_r = binary_recall(tech_logits[:, tech_idx], tech_gt[:, tech_idx], threshold)
-                tech_f = binary_f1_score(tech_logits[:, tech_idx], tech_gt[:, tech_idx], threshold)
-            else:
-                tech_auroc = np.nan
-                tech_p = np.nan
-                tech_r = np.nan
-                tech_f = np.nan
-            tech_a = binary_accuracy(tech_logits[:, tech_idx], tech_gt[:, tech_idx], threshold)
-            res = res + [tech_p, tech_r, tech_f, tech_a, tech_auroc]
+            res[tech_name] = TETask._test_metrics(tech_logits[:, tech_idx], tech_gt[:, tech_idx], threshold)
 
             fig = f0_tech_to_figure(gt_f0.numpy(), ph_bd.numpy(), tech_pred[:, tech_idx].numpy(), tech_gt[:, tech_idx].numpy(),
                                     tech_probs[:, tech_idx].numpy(), tech_name, fig_name=item_name,
                                     save_path=f'{gen_dir}/plot/{item_name}[{tech_name}].png')
             plt.close(fig)
 
-        gender = 'male' if 'Tenor' or 'Bass' in item_name else 'female'
+        fields = item_name.split('#')
+        voice = fields[1].split('-') if len(fields) > 1 else []
+        if 'Tenor' in voice or 'Bass' in voice:
+            gender = 'male'
+        elif 'Alto' in voice or 'Soprano' in voice:
+            gender = 'female'
+        else:
+            gender = None
         return gender, res
 
     def test_end(self, outputs):
         res_dict = {'male': [], 'female': [], 'overall': []}
         for r_id, r in tqdm(self.saving_result_pool.get_results(), total=len(self.saving_result_pool)):
-            res_dict[r[0]].append(r[1])
+            if r[0] in ('male', 'female'):
+                res_dict[r[0]].append(r[1])
             res_dict['overall'].append(r[1])
 
+        tech_names = ['overall', 'breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
+        metric_names = ['precision', 'recall', 'f1', 'accuracy', 'auroc']
         for gender, res in res_dict.items():
             print("=" * 20 + f" {gender} " + "=" * 20)
-            res = np.array(res)
-            results = []
-            for i in range(res.shape[1]):
-                _res = res[:, i]
-                results.append(np.mean(_res[~np.isnan(_res)]))
-
-            tech_names = ['overall', 'breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
-            for tech_idx, tech_name in enumerate(tech_names):
-                print(f"{tech_name}: precision: {results[4 * tech_idx]:.3f}, recall: {results[4 * tech_idx + 1]:.3f}, f1: {results[4 * tech_idx + 2]:.3f}, accuracy: {results[4 * tech_idx + 3]:.3f}, auroc: {results[4 * tech_idx + 4]:.3f}")
+            for tech_name in tech_names:
+                scores = {}
+                for metric in metric_names:
+                    values = np.array([r[tech_name][metric] for r in res], dtype=float)
+                    values = values[~np.isnan(values)]
+                    scores[metric] = np.mean(values) if len(values) else np.nan
+                print(f"{tech_name}: " + ", ".join(f"{metric}: {scores[metric]:.3f}" for metric in metric_names))
 
 
 class TEODTask(TETask):
