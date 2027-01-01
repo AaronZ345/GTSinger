@@ -35,12 +35,60 @@ class TechExtractionBinarizer(BaseBinarizer):
         self.device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
     def split_train_test_set(self, item_names):
-        item_names = deepcopy(item_names)
-        test_item_names = [x for x in item_names if any([ts in x for ts in hparams['test_prefixes']])]
-        train_item_names = [x for x in item_names if x not in set(test_item_names)]
+        def parse_selectors(prefixes):
+            if not isinstance(prefixes, (list, tuple)):
+                raise ValueError("Split selectors must be a list")
+            selectors = []
+            for prefix in prefixes:
+                if not isinstance(prefix, str) or not prefix.rstrip('#').strip():
+                    raise ValueError(f"Invalid split selector: {prefix!r}")
+                fields = prefix.rstrip('#').split('#')
+                if not all(fields):
+                    raise ValueError(f"Invalid split selector: {prefix!r}")
+                selectors.append(fields)
+            return selectors
+
+        def matches(item_name, selectors):
+            fields = item_name.split('#')
+            return any(fields[:len(selector)] == selector for selector in selectors)
+
+        test_selectors = parse_selectors(hparams['test_prefixes'])
+        valid_selectors = parse_selectors(hparams.get('valid_prefixes', []))
+        groups = {}
+        for item_name in item_names:
+            group = tuple(item_name.split('#')[:4])
+            groups.setdefault(group, []).append(item_name)
+        test_groups = {group for group, members in groups.items()
+                       if any(matches(x, test_selectors) for x in members)}
+        if valid_selectors:
+            valid_groups = {group for group, members in groups.items()
+                            if any(matches(x, valid_selectors) for x in members)}
+        else:
+            group_names = sorted(set(groups) - test_groups)
+            random.Random(hparams.get('seed', 42)).shuffle(group_names)
+            start, end = self.binarization_args['valid_range']
+            target = len(item_names) - start if end == -1 else end - start
+            valid_groups = set()
+            valid_count = 0
+            if target > 0 and len(group_names) < 2:
+                raise ValueError("Provide separate validation selectors or at least two non-test groups")
+            for group in group_names[:-1]:
+                if valid_count >= target:
+                    break
+                valid_groups.add(group)
+                valid_count += len(groups[group])
+        if test_groups & valid_groups:
+            raise ValueError("Validation and test selectors overlap")
+        test_set = {x for group in test_groups for x in groups[group]}
+        valid_set = {x for group in valid_groups for x in groups[group]}
+        test_item_names = [x for x in item_names if x in test_set]
+        valid_item_names = [x for x in item_names if x in valid_set]
+        held_out = test_set | valid_set
+        train_item_names = [x for x in item_names if x not in held_out]
         logging.info("train {}".format(len(train_item_names)))
+        logging.info("valid {}".format(len(valid_item_names)))
         logging.info("test {}".format(len(test_item_names)))
-        return train_item_names, test_item_names
+        return train_item_names, test_item_names, valid_item_names
 
     def load_meta_data(self):
         metafile_paths = glob.glob(f"{self.processed_data_dir}/*/metadata.json")
@@ -67,7 +115,7 @@ class TechExtractionBinarizer(BaseBinarizer):
         if self.binarization_args['shuffle']:
             random.seed(hparams.get('seed', 42))
             random.shuffle(self.item_names)
-        self._train_item_names, self._test_item_names = self.split_train_test_set(self.item_names)
+        self._train_item_names, self._test_item_names, self._valid_item_names = self.split_train_test_set(self.item_names)
 
     @property
     def train_item_names(self):
@@ -75,7 +123,7 @@ class TechExtractionBinarizer(BaseBinarizer):
 
     @property
     def valid_item_names(self):
-        return self._test_item_names
+        return self._valid_item_names
 
     @property
     def test_item_names(self):
@@ -259,10 +307,10 @@ class OutDomainTechExtractionBinarizer(TechExtractionBinarizer):
         if self.binarization_args['shuffle']:
             random.seed(hparams.get('seed', 42))
             random.shuffle(self.item_names)
-        self._train_item_names, self._test_item_names = [], deepcopy(self.item_names)
+        self._train_item_names, self._test_item_names, self._valid_item_names = self.split_train_test_set(self.item_names)
 
     def split_train_test_set(self, item_names):
-        return [], item_names
+        return [], deepcopy(item_names), []
 
     def process(self):
         self.load_meta_data()

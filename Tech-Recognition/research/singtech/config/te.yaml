@@ -18,6 +18,7 @@ binarization_args:
 
 task_cls: research.singtech.te_task.TETask
 
+valid_prefixes: []
 test_prefixes: [
   # The item name of the test_prefixes should be the same as the name of the test_prefixes in the dataset.
 ]

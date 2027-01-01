@@ -1,7 +1,6 @@
 # binarizer for style singing
 
 import random, os, json
-from copy import deepcopy
 import logging
 from data_gen.tts.base_binarizer import BinarizationError
 from utils.hparams import hparams
@@ -250,10 +249,33 @@ class SingingBinarizer(BaseBinarizer):
         super().__init__()
 
     def split_train_test_set(self, item_names):
-        item_names = deepcopy(item_names)
-        test_item_names = [x for x in item_names if any([ts in x for ts in hparams['test_prefixes']])]
-        valid_item_names = [x for x in item_names if any([ts in x for ts in hparams['valid_prefixes']])]
-        train_item_names = [x for x in item_names if x not in set(test_item_names)]
+        def parse_selectors(prefixes):
+            if not isinstance(prefixes, (list, tuple)):
+                raise ValueError("Split selectors must be a list")
+            selectors = []
+            for prefix in prefixes:
+                if not isinstance(prefix, str) or not prefix.rstrip('#').strip():
+                    raise ValueError(f"Invalid split selector: {prefix!r}")
+                fields = prefix.rstrip('#').split('#')
+                if not all(fields):
+                    raise ValueError(f"Invalid split selector: {prefix!r}")
+                selectors.append(fields)
+            return selectors
+
+        def matches(item_name, selectors):
+            fields = item_name.split('#')
+            return any(fields[:len(selector)] == selector for selector in selectors)
+
+        test_selectors = parse_selectors(hparams['test_prefixes'])
+        valid_selectors = parse_selectors(hparams['valid_prefixes'])
+        test_item_names = [x for x in item_names if matches(x, test_selectors)]
+        valid_item_names = [x for x in item_names if matches(x, valid_selectors)]
+        test_set = set(test_item_names)
+        valid_set = set(valid_item_names)
+        if test_set & valid_set:
+            raise ValueError("Validation and test selectors overlap")
+        held_out = test_set | valid_set
+        train_item_names = [x for x in item_names if x not in held_out]
         logging.info("train {}".format(len(train_item_names)))
         logging.info("valid {}".format(len(valid_item_names)))
         logging.info("test {}".format(len(test_item_names)))
