@@ -308,11 +308,10 @@ class SingingBinarizer(BaseBinarizer):
     def process(self):
         self.load_meta_data()
         self.word_encoder = None
-        EmotionEncoder.load_model(hparams['emotion_encoder_path'])
+        if hparams['emo']:
+            EmotionEncoder.load_model(hparams['emotion_encoder_path'])
         os.makedirs(hparams['binary_data_dir'], exist_ok=True)
-        # for fn in ['phone_set.json']:
-        #     remove_file(f"{hparams['binary_data_dir']}/{fn}")
-        #     copy_file(f"{hparams['processed_data_dir']}/{fn}", f"{hparams['binary_data_dir']}/{fn}")
+        copy_file(f"{hparams['processed_data_dir']}/phone_set.json", f"{hparams['binary_data_dir']}/phone_set.json")
         self.process_data('valid')
         self.process_data('test')
         self.process_data('train')
@@ -340,14 +339,14 @@ class SingingBinarizer(BaseBinarizer):
             voice_encoder = VoiceEncoder().cuda()
         for item_id, item in multiprocess_run_tqdm(process_item, args, desc='Processing data'):
             if item is None:
-                import sys
-                sys.exit()
-            if not self.binarization_args['with_wav'] and 'wav' in item:
-                del item['wav']
+                raise ValueError(f"Failed to process item {item_id}")
             item['spk_embed'] = voice_encoder.embed_utterance(item['wav']) \
                 if self.binarization_args['with_spk_embed'] else None
-            processed_wav = preprocess_wav(item['wav_fn'])
-            item['emo_embed'] = Embed_utterance(processed_wav, using_partials=True)
+            if hparams['emo']:
+                processed_wav = preprocess_wav(item['wav_fn'])
+                item['emo_embed'] = Embed_utterance(processed_wav, using_partials=True)
+            if not self.binarization_args['with_wav'] and 'wav' in item:
+                del item['wav']
             builder.add_item(item)
             lengths.append(item['len'])
             total_sec += item['sec']

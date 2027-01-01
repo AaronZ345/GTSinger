@@ -131,6 +131,8 @@ class TechExtractor(nn.Module):
         # note pitch prediction
         attn = torch.sigmoid(self.multihead_dot_attn(feat))     # [B, T, C] -> [B, T, num_head]
         attn = F.dropout(attn, self.dropout, train)
+        if non_padding is not None:
+            attn = attn * non_padding.unsqueeze(-1).to(attn.dtype)
         attn_feat = feat.unsqueeze(3) * attn.unsqueeze(2)   # [B, T, C, 1] x [B, T, 1, num_head] -> [B, T, C, num_head]
         attn_feat = torch.mean(attn_feat, dim=-1)   # [B, T, C, num_head] -> [B, T, C]
         

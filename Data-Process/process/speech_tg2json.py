@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
 import glob
 import os
 import textgrid
@@ -7,7 +10,7 @@ import argparse
 import tqdm
 import librosa
 
-from data_process.utils.phonemes import ALL_PHONES_LIST, enum
+from phonemes import ALL_PHONES_LIST, enum
 
 def get_wav_time(wav_path):
     """

@@ -25,7 +25,7 @@ from modules.pe.rmvpe import RMVPE
 import modules.pe.rmvpe.extractor as f0_extractor
 
 # rmvpe = None
-# f0_dict, f0_hopsize, f0_sr = None, None, None
+f0_dict = None
 
 class TechExtractionBinarizer(BaseBinarizer):
     def __init__(self, processed_data_dir=None):
@@ -91,7 +91,10 @@ class TechExtractionBinarizer(BaseBinarizer):
         return train_item_names, test_item_names, valid_item_names
 
     def load_meta_data(self):
-        metafile_paths = glob.glob(f"{self.processed_data_dir}/*/metadata.json")
+        root_metadata = os.path.join(self.processed_data_dir, 'metadata.json')
+        metafile_paths = [root_metadata] if os.path.isfile(root_metadata) else sorted(glob.glob(f"{self.processed_data_dir}/*/metadata.json"))
+        if not metafile_paths:
+            raise FileNotFoundError(f"No metadata.json found in {self.processed_data_dir}")
         ds_names = "your_dataset_name"
         #metafile_path = hparams.get('metafile_path', f"{self.processed_data_dir}/metadata.json")
         #if ',' in metafile_path:
@@ -106,7 +109,7 @@ class TechExtractionBinarizer(BaseBinarizer):
                 # print(r)
                 item_name = r['item_name']
                 if item_name in self.items:
-                    print(f'warning: item name {item_name} duplicated')
+                    raise ValueError(f'Duplicate item name: {item_name}')
                 self.items[item_name] = r
                 self.item_names.append(item_name)
                 self.items[item_name]['ds_name'] = ds_names
@@ -116,6 +119,10 @@ class TechExtractionBinarizer(BaseBinarizer):
             random.seed(hparams.get('seed', 42))
             random.shuffle(self.item_names)
         self._train_item_names, self._test_item_names, self._valid_item_names = self.split_train_test_set(self.item_names)
+        if not self.item_names:
+            raise ValueError("Metadata is empty")
+        if not self._train_item_names or not self._valid_item_names or (hparams['test_prefixes'] and not self._test_item_names):
+            raise ValueError("Configured train, validation, or test split is empty")
 
     @property
     def train_item_names(self):
@@ -173,16 +180,15 @@ class TechExtractionBinarizer(BaseBinarizer):
         args = [item for item in meta_data]
 
         # extract f0
-        if hparams.get('pe', 'pw') == 'rmvpe':
+        if args and not hparams.get('f0_filepath', '') and hparams.get('pe', 'pw') == 'rmvpe':
             wav_fns = [item['wav_fn'] for item in args]
             f0s = f0_extractor.extract(wav_fns, ckpt=hparams.get('pe_ckpt', None), sr=hparams['audio_sample_rate'],
                                        hop_size=hparams['hop_size'], fmax=hparams['f0_max'], fmin=hparams['f0_min'],
-                                       device='cuda')
+                                       device=str(self.device))
             args = [{**item, **{'f0': f0s[idx]}} for idx, item in enumerate(args)]
 
-        for item_id, (_, item) in enumerate(
-                zip(tqdm(meta_data, desc='| Processing data', total=len(args)),
-                    chunked_multiprocess_run(process_item, args))):
+        processed = chunked_multiprocess_run(process_item, args) if args else []
+        for item in tqdm(processed, desc='| Processing data', total=len(args)):
             if item is None:
                 continue
             if not self.binarization_args['with_wav'] and 'wav' in item:
@@ -194,6 +200,8 @@ class TechExtractionBinarizer(BaseBinarizer):
             lengths.append(item['len'])
             total_sec += item['sec']
         builder.finalize()
+        if args and not lengths:
+            raise ValueError(f'No items successfully processed for {prefix}')
         np.save(f'{data_dir}/{prefix}_lengths.npy', lengths)
         print(f"| {prefix} total duration: {total_sec:.3f}s")
 
@@ -221,7 +229,7 @@ class TechExtractionBinarizer(BaseBinarizer):
                     elif delta_l > 0:
                         f0 = np.concatenate((f0, np.full(delta_l, fill_value=f0[-1])), axis=0)
             else:
-                global f0_dict, f0_hopsize, f0_sr
+                global f0_dict
                 # NOTE: f0 的 sr 和 hopsize，必须和本 config 所设定的一致！
                 if f0_dict is None:
                     f0_filepaths = hparams.get('f0_filepath', '')
@@ -243,8 +251,7 @@ class TechExtractionBinarizer(BaseBinarizer):
 
             mel2ph, mel2word, dur_word = self.process_align(item["ph_durs"], mel, item.get('ph2words', None))
             item['mel2ph']= mel2ph
-            if mel2word!= None and mel2word[0] == 0:    # better start from 1, consistent with mel2ph
-                mel2word = [i + 1 for i in mel2word]
+            if mel2word is not None:
                 item['mel2word'], item['dur_word'] = mel2word, dur_word
 
             if binarization_args.get('with_breathiness', False):
@@ -276,10 +283,12 @@ class TechExtractionBinarizer(BaseBinarizer):
             startTime = startTime + ph_durs[i_ph]
 
         mel2word, dur_word = None, None
-        if ph2words!= None:
-            mel2word = [ph2words[p - 1] for p in mel2ph]
-            dur_word = mel2token_to_dur(mel2word, max(ph2words))
-            dur_word = dur_word.tolist()
+        if ph2words is not None and len(ph2words):
+            word_indices = np.asarray(ph2words, dtype=int)
+            if len(word_indices) and word_indices.min() == 0:
+                word_indices = word_indices + 1
+            mel2word = [int(word_indices[p - 1]) if p > 0 else 0 for p in mel2ph]
+            dur_word = np.bincount(mel2word, minlength=int(word_indices.max()) + 1)[1:].tolist()
         return mel2ph, mel2word, dur_word
 
 class OutDomainTechExtractionBinarizer(TechExtractionBinarizer):
@@ -298,7 +307,7 @@ class OutDomainTechExtractionBinarizer(TechExtractionBinarizer):
             for r in tqdm(items_list, desc=f'| Loading meta data for dataset {ds_names} {idx}.'):
                 item_name = r['item_name']
                 if item_name in self.items:
-                    print(f'warning: item name {item_name} duplicated')
+                    raise ValueError(f'Duplicate item name: {item_name}')
                 self.items[item_name] = r
                 self.item_names.append(item_name)
                 self.items[item_name]['ds_name'] = ds_names

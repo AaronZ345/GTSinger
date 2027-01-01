@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
 # 根据textgrid 分割音频以及相应的textgrid
 import argparse
 import json
@@ -9,7 +12,7 @@ import audio
 import librosa
 import glob
 import difflib
-import data_process.utils.seg as seg
+import seg
 
 # process the segementation of textgrid
 def seg_tg(item_name, sen_id, start_pos, end_pos, word_list, target_dir):

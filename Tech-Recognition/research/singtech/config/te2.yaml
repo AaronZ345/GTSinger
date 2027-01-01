@@ -18,33 +18,6 @@ binarization_args:
 
 task_cls: research.singtech.te_task.TETask
 
-test_prefixes: [
-    "Chinese#ZH-Alto-1#Breathy#不再见",
-  "Chinese#ZH-Tenor-1#Breathy#不染",
-  "Chinese#ZH-Tenor-1#Pharyngeal#不为谁而作的歌",
-  "Chinese#ZH-Alto-1#Pharyngeal#不为谁而作的歌",
-  "Chinese#ZH-Alto-1#Vibrato#不再见",
-  "Chinese#ZH-Tenor-1#Vibrato#从前慢",
-  "Chinese#ZH-Tenor-1#Glissando#不染",
-  "Chinese#ZH-Alto-1#Glissando#传奇",
-  "Chinese#ZH-Alto-1#Mixed_Voice_and_Falsetto#一次就好",
-  "Chinese#ZH-Tenor-1#Mixed_Voice_and_Falsetto#一次就好",
-
-  "English#EN-Alto-1#Breathy#all is found",
-  "English#EN-Alto-1#Pharyngeal#beauty and the beast",
-  "English#EN-Alto-2#Vibrato#A Thousand Years",
-  "English#EN-Alto-2#Glissando#A Thousand Years",
-  "English#EN-Alto-2#Mixed_Voice_and_Falsetto#A Thousand Years",
-  "English#EN-Alto-2#Mixed_Voice_and_Falsetto#All of Me",
-
-  # "Spanish#ES-Bass-1#Mixed_Voice_and_Falsetto#Aire",
-  # "German#DE-Tenor-1#Mixed_Voice_and_Falsetto#An die Laute",
-  # "French#FR-Tenor-1#Mixed_Voice_and_Falsetto#Le Toréador",
-  # "Russian#RU-Alto-1#Mixed_Voice_and_Falsetto#Аня Облонская",
-  # "Japanese#JA-Tenor-1#Mixed_Voice_and_Falsetto#Heartful song",
-  # "Korean#KO-Soprano-1#Mixed_Voice_and_Falsetto#all with you",
-  # "Italian#IT-Bass-1#Mixed_Voice_and_Falsetto#Gioia dell'amore"
-]
 
 bkb_net: zipformer
 encoder_dims: 256

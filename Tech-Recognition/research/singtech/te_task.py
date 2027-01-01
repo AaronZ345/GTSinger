@@ -84,11 +84,13 @@ class ImbalancedDatasetSampler(torch.utils.data.sampler.Sampler):
         self.weights = torch.DoubleTensor(weights.to_list())
 
     def _get_labels(self, dataset):
-        indices = dataset.ordered_indices()
+        indices = range(len(dataset))
         if self.get_label_fn != None:
             return [self.get_label_fn(id) for id in indices]
-        elif dataset.get_label != None:
+        elif getattr(dataset, 'get_label', None) is not None:
             return [dataset.get_label(id) for id in indices]
+        elif isinstance(dataset, torch.utils.data.ConcatDataset):
+            return [label for part in dataset.datasets for label in self._get_labels(part)]
         else:
             raise NotImplementedError
 
@@ -229,27 +231,26 @@ class TETask(SpeechBaseTask):
         variance = {'breathiness': breathiness, 'energy': energy, 'zcr': zcr}
 
         output = self.model(mel=mel, ph_bd=ph_bd, pitch=pitch_coarse, uv=uv, variance=variance,
-                            non_padding=mel_nonpadding, train=not infer)
+                            non_padding=mel_nonpadding, train=self.model.training and not infer)
         losses = {}
         if not infer:
             techs = sample['techs']
             tech_ids = sample['tech_ids']
             if hparams.get('apply_tech_group_loss', False) and tech_ids is not None:
-                self.add_tech_group_loss(output['tech_logits'], techs, tech_ids, losses)
+                self.add_tech_group_loss(output['tech_logits'], techs, tech_ids, losses, sample['tech_mask'])
             else:
-                self.add_tech_loss(output['tech_logits'], techs, losses)
+                self.add_tech_loss(output['tech_logits'], techs, losses, sample['tech_mask'])
         return losses, output
         
-    def add_tech_group_loss(self, tech_logits, techs, tech_ids, losses):
+    def add_tech_group_loss(self, tech_logits, techs, tech_ids, losses, tech_mask):
         bsz, T, num_techs = tech_logits.shape
         techs = techs.float()
-        tech_losses = torch.zeros([T, num_techs], device=tech_logits.device)
-        for b_idx in range(bsz):
-            # NOTE: tech_ids is a index list
-            tech_losses_i = F.binary_cross_entropy_with_logits(tech_logits[b_idx, :, tech_ids[b_idx]], techs[b_idx, :, tech_ids[b_idx]], reduction='none')  # [T, len(tech_ids)]
-            tech_losses[:, tech_ids[b_idx]] += tech_losses_i    # [T, C]
-        tech_losses /= bsz
-        tech_losses = tech_losses.mean(0)
+        tech_losses = F.binary_cross_entropy_with_logits(tech_logits, techs, reduction='none')
+        group_mask = torch.zeros((bsz, num_techs), dtype=torch.bool, device=tech_logits.device)
+        for b_idx, ids in enumerate(tech_ids):
+            group_mask[b_idx, ids] = True
+        mask = tech_mask.unsqueeze(-1) & group_mask.unsqueeze(1)
+        tech_losses = (tech_losses * mask).sum((0, 1)) / tech_mask.sum().clamp_min(1)
         lambda_tech = hparams.get('lambda_tech', 1.0)
         lambdas_tech = hparams.get('lambdas_tech', '')
         if lambdas_tech != '' and '-' in lambdas_tech:
@@ -264,10 +265,10 @@ class TETask(SpeechBaseTask):
         losses['mix'] = tech_losses[4] * lambda_tech[4]
         losses['falsetto'] = tech_losses[5] * lambda_tech[5]
 
-    def add_tech_loss(self, tech_logits, techs, losses):
+    def add_tech_loss(self, tech_logits, techs, losses, tech_mask):
         bsz, T, num_techs = tech_logits.shape
         tech_losses = F.binary_cross_entropy_with_logits(tech_logits, techs.float(), reduction='none')  # [B, T, C]
-        tech_losses = tech_losses.reshape(-1, num_techs).mean(0)    # [C]
+        tech_losses = (tech_losses * tech_mask.unsqueeze(-1)).sum((0, 1)) / tech_mask.sum().clamp_min(1)    # [C]
         lambda_tech = hparams.get('lambda_tech', 1.0)
         lambdas_tech = hparams.get('lambdas_tech', '')
         if lambdas_tech != '' and '-' in lambdas_tech:
@@ -285,7 +286,7 @@ class TETask(SpeechBaseTask):
         if hparams.get('tech_focal_loss', None) not in ['none', None, 0]:
             gamma = float(hparams.get('tech_focal_loss', None))
             focal_loss = sigmoid_focal_loss(
-                tech_logits, techs.float(), alpha=-1, gamma=gamma, reduction='mean')
+                tech_logits[tech_mask], techs.float()[tech_mask], alpha=-1, gamma=gamma, reduction='mean')
             losses['tech_fc'] = focal_loss * hparams.get('lambda_tech_focal', 1.0)
 
     def validation_start(self):
@@ -301,53 +302,36 @@ class TETask(SpeechBaseTask):
         outputs['total_loss'] = sum(outputs['losses'].values())
         outputs['nsamples'] = sample['nsamples']
         if batch_idx < hparams['num_valid_stats']:
-            mel = sample['mels']
-            pitch_coarse = sample['pitch_coarse']
-            uv = sample['uv'].long()
-            mel_nonpadding = sample['mel_nonpadding']
-            breathiness = sample.get('breathiness', None)
-            energy = sample.get('energy', None)
-            zcr = sample.get('zcr', None)
-            variance = {'breathiness': breathiness, 'energy': energy, 'zcr': zcr}
             ph_bd = sample['ph_bd']
             techs = sample['techs']
             gt_f0 = denorm_f0(sample['f0'], sample["uv"])
 
-            with torch.no_grad():
-                # no note_bd
-                output = self.model(mel=mel, ph_bd=ph_bd, pitch=pitch_coarse, uv=uv, variance=variance,
-                                    non_padding=mel_nonpadding, train=True)
-                tech_logits = output['tech_logits']
-                tech_probs = torch.sigmoid(tech_logits)
-                tech_pred = output['tech_pred']
-                threshold = hparams.get('tech_threshold', 0.8)
+            tech_probs = torch.sigmoid(model_out['tech_logits'])
+            tech_pred = model_out['tech_pred']
+            threshold = hparams.get('tech_threshold', 0.8)
+            mask = sample['tech_mask']
+            gt = techs[mask]
+            probs = tech_probs[mask]
+            tech_names = ['breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
+            names = [('tech', probs, gt)] + [(name, probs[:, i], gt[:, i]) for i, name in enumerate(tech_names)]
+            for name, pred, target in names:
+                scores = self._test_metrics(pred, target, threshold)
+                for short, metric in [('p', 'precision'), ('r', 'recall'), ('f', 'f1'), ('a', 'accuracy'), ('auroc', 'auroc')]:
+                    if not np.isnan(scores[metric]):
+                        outputs['losses'][f'{name}_{short}'] = scores[metric]
 
-                if torch.sum(techs) > 0:
-                    if torch.any(techs == 0):
-                        outputs['losses']['tech_auroc'] = binary_auroc(tech_logits, techs)
-                    outputs['losses']['tech_p'] = binary_precision(tech_logits, techs, threshold)
-                    outputs['losses']['tech_r'] = binary_recall(tech_logits, techs, threshold)
-                    outputs['losses']['tech_f'] = binary_f1_score(tech_logits, techs, threshold)
-                outputs['losses']['tech_a'] = binary_accuracy(tech_logits, techs, threshold)
-
-                tech_names = ['breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
+            if batch_idx < hparams['num_valid_plots']:
+                n = int(sample['ph_counts'][0])
+                t = int(sample['frame_counts'][0])
                 for tech_idx, tech_name in enumerate(tech_names):
-                    if torch.sum(techs[:, :, tech_idx]) > 0:
-                        if torch.any(techs[:, :, tech_idx] == 0):
-                            outputs['losses'][f'{tech_name}_auroc'] = binary_auroc(tech_logits[:, :, tech_idx], techs[:, :, tech_idx])
-                        outputs['losses'][f'{tech_name}_p'] = binary_precision(tech_logits[:, :, tech_idx], techs[:, :, tech_idx], threshold)
-                        outputs['losses'][f'{tech_name}_r'] = binary_recall(tech_logits[:, :, tech_idx], techs[:, :, tech_idx], threshold)
-                        outputs['losses'][f'{tech_name}_f'] = binary_f1_score(tech_logits[:, :, tech_idx], techs[:, :, tech_idx], threshold)
-                    outputs['losses'][f'{tech_name}_a'] = binary_accuracy(tech_logits[:, :, tech_idx], techs[:, :, tech_idx], threshold)
-                    if batch_idx < hparams['num_valid_plots']:
-                        self.logger.add_figure(
-                            f'tech_{tech_name}_{batch_idx}',
-                            f0_tech_to_figure(gt_f0[0].data.cpu().numpy(), ph_bd[0].data.cpu().numpy(),
-                                              tech_pred[0, :, tech_idx].data.cpu().numpy(),
-                                              techs[0, :, tech_idx].data.cpu().numpy(),
-                                              tech_probs[0, :, tech_idx].data.cpu().numpy(),
-                                              tech_name, fig_name=sample['item_name']),
-                            self.global_step)
+                    self.logger.add_figure(
+                        f'tech_{tech_name}_{batch_idx}',
+                        f0_tech_to_figure(gt_f0[0, :t].data.cpu().numpy(), ph_bd[0, :t].data.cpu().numpy(),
+                                          tech_pred[0, :n, tech_idx].data.cpu().numpy(),
+                                          techs[0, :n, tech_idx].data.cpu().numpy(),
+                                          tech_probs[0, :n, tech_idx].data.cpu().numpy(),
+                                          tech_name, fig_name=sample['item_name'][0]),
+                        self.global_step)
 
             self.save_valid_result(sample, batch_idx, model_out)
         outputs = tensors_to_scalars(outputs)
@@ -370,40 +354,37 @@ class TETask(SpeechBaseTask):
 
     def test_step(self, sample, batch_idx):
         _, outputs = self.run_model(sample, infer=True)
-        ph_bd = sample['ph_bd'][0].cpu()
-        tech_gt = sample['techs'][0].cpu()
-        f0 = denorm_f0(sample['f0'], sample['uv'])[0].cpu()
-        tech_logits = outputs['tech_logits'][0].cpu()
-        tech_probs = torch.sigmoid(outputs['tech_logits'])[0].cpu()
-        tech_pred = outputs['tech_pred'][0].cpu()
+        f0 = denorm_f0(sample['f0'], sample['uv'])
+        probs = torch.sigmoid(outputs['tech_logits'])
         threshold = hparams.get('tech_threshold', 0.8)
-
-        item_name = sample['item_name'][0]
-        gen_dir = self.gen_dir
-        self.saving_result_pool.add_job(self.save_result, args=[
-            item_name, gen_dir, f0, ph_bd, tech_gt, tech_probs, tech_pred, tech_logits, threshold])
+        for i, item_name in enumerate(sample['item_name']):
+            n, t = int(sample['ph_counts'][i]), int(sample['frame_counts'][i])
+            self.saving_result_pool.add_job(self.save_result, args=[
+                item_name, self.gen_dir, f0[i, :t].cpu(), sample['ph_bd'][i, :t].cpu(),
+                sample['techs'][i, :n].cpu(), probs[i, :n].cpu(), outputs['tech_pred'][i, :n].cpu(),
+                outputs['tech_logits'][i, :n].cpu(), threshold])
         return {}
 
     @staticmethod
-    def _test_metrics(logits, target, threshold):
+    def _test_metrics(probs, target, threshold):
         scores = dict(precision=np.nan, recall=np.nan, f1=np.nan, accuracy=np.nan, auroc=np.nan)
         if torch.sum(target) > 0:
-            scores['precision'] = float(binary_precision(logits, target, threshold))
-            scores['recall'] = float(binary_recall(logits, target, threshold))
-            scores['f1'] = float(binary_f1_score(logits, target, threshold))
+            scores['precision'] = float(binary_precision(probs, target, threshold))
+            scores['recall'] = float(binary_recall(probs, target, threshold))
+            scores['f1'] = float(binary_f1_score(probs, target, threshold))
             if torch.any(target == 0):
-                scores['auroc'] = float(binary_auroc(logits, target))
-        scores['accuracy'] = float(binary_accuracy(logits, target, threshold))
+                scores['auroc'] = float(binary_auroc(probs, target))
+        scores['accuracy'] = float(binary_accuracy(probs, target, threshold))
         return scores
 
     @staticmethod
     def save_result(item_name, gen_dir, gt_f0=None, ph_bd=None, tech_gt=None, tech_probs=None, tech_pred=None,
                     tech_logits=None, threshold=0.8):
-        res = {'overall': TETask._test_metrics(tech_logits, tech_gt, threshold)}
+        res = {'overall': TETask._test_metrics(tech_probs, tech_gt, threshold)}
 
         tech_names = ['breathe', 'pharyngeal', 'vibrato', 'glissando', 'mix', 'falsetto']
         for tech_idx, tech_name in enumerate(tech_names):
-            res[tech_name] = TETask._test_metrics(tech_logits[:, tech_idx], tech_gt[:, tech_idx], threshold)
+            res[tech_name] = TETask._test_metrics(tech_probs[:, tech_idx], tech_gt[:, tech_idx], threshold)
 
             fig = f0_tech_to_figure(gt_f0.numpy(), ph_bd.numpy(), tech_pred[:, tech_idx].numpy(), tech_gt[:, tech_idx].numpy(),
                                     tech_probs[:, tech_idx].numpy(), tech_name, fig_name=item_name,
@@ -451,20 +432,15 @@ class TEODTask(TETask):
 
     def test_step(self, sample, batch_idx):
         _, outputs = self.run_model(sample, infer=True)
-        ph_bd = sample['ph_bd'][0].cpu()
-        ph = sample['ph'][0]
-        # tech_gt = sample['techs'][0].cpu()
-        f0 = denorm_f0(sample['f0'], sample['uv'])[0].cpu()
-        tech_logits = outputs['tech_logits'][0].cpu()
-        tech_probs = torch.sigmoid(outputs['tech_logits'])[0].cpu()
-        tech_pred = outputs['tech_pred'][0].cpu()
+        f0 = denorm_f0(sample['f0'], sample['uv'])
+        probs = torch.sigmoid(outputs['tech_logits'])
         threshold = hparams.get('tech_threshold', 0.8)
-
-        item_name = sample['item_name'][0]
-        gen_dir = self.gen_dir
-        # self.save_result(item_name,gen_dir, f0, ph_bd, tech_gt, tech_probs, tech_pred, tech_logits, threshold)
-        self.saving_result_pool.add_job(self.save_result, args=[
-            item_name, gen_dir, f0, ph, ph_bd, None, tech_probs, tech_pred, tech_logits, threshold])
+        for i, item_name in enumerate(sample['item_name']):
+            n, t = int(sample['ph_counts'][i]), int(sample['frame_counts'][i])
+            self.saving_result_pool.add_job(self.save_result, args=[
+                item_name, self.gen_dir, f0[i, :t].cpu(), sample['ph'][i], sample['ph_bd'][i, :t].cpu(),
+                None, probs[i, :n].cpu(), outputs['tech_pred'][i, :n].cpu(),
+                outputs['tech_logits'][i, :n].cpu(), threshold])
         return {}
 
     @staticmethod

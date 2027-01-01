@@ -1,3 +1,6 @@
+import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "utils"))
 # python -u "check_tg_midi_foreign.py" --data-dir ~/Desktop/俄语_女声_第3周录音 --language russian
 import glob
 import os
@@ -8,7 +11,7 @@ import numpy as np
 import argparse
 import difflib
 import tqdm
-from data_process.utils.phonemes import ALL_PHONES_LIST, enum
+from phonemes import ALL_PHONES_LIST, enum
 
 
 # Check word list consistency between two TextGrid files

@@ -5,7 +5,7 @@ import json
 import argparse
 import tqdm
 
-def cal_dur(self, duration, divisions, tempo):
+def cal_dur(duration, divisions, tempo):
     return float(duration) / float(divisions) * 60.0 / float(tempo)
 
 def tg_hier(tg_path):
@@ -104,24 +104,15 @@ def tg_hier(tg_path):
                 word_dict_list[idx]['pharyngeal'].append(pharyngeal_list[n])
                 word_dict_list[idx]['vibrato'].append(vibrato_list[n])
                 word_dict_list[idx]['glissando'].append(glissando_list[n])
-        if word_dict_list[idx]['mix']=='1':
-            word_dict_list[idx]['tech']+=' 1'
-        if word_dict_list[idx]['falsetto']=='1':
-            word_dict_list[idx]['tech']+=' 2'
-        if word_dict_list[idx]['breathe']=='1':
-            word_dict_list[idx]['tech']+=' 3'
-        if word_dict_list[idx]['pharyngeal']=='1':
-            word_dict_list[idx]['tech']+=' 4'
-        if word_dict_list[idx]['vibrato']=='1':
-            word_dict_list[idx]['tech']+=' 5'
-        if word_dict_list[idx]['glissando']=='1':
-            word_dict_list[idx]['tech']+=' 6'
-          
+    for word in word_dict_list:
+        word['tech'] = ''.join(f' {i}' for i, name in enumerate(
+            ('mix', 'falsetto', 'breathe', 'pharyngeal', 'vibrato', 'glissando'), 1
+        ) if '1' in word[name])
 
     assert idx == len(word_dict_list)-1, f"ph not align, {idx} != {len(word_dict_list)}"
 
     # get tempo and note information
-    xml_fn=tg_path.replace('.Textgrid','.musicxml')
+    xml_fn = os.path.splitext(tg_path)[0] + '.musicxml'
     with open(xml_fn, "r") as f:
         score_list = json.load(f)
     divisions = int(score_list[0]["divisions"])
@@ -141,11 +132,13 @@ def tg_hier(tg_path):
 
     for word in word_dict_list:
         time=word['start_time']
-        for note in word['note']:
-            dur=word['note_dur']/(word['end_time']-word['start_time'])
-            word['note_start']=time
-            word['note_end']=time+dur
-            time=time+dur
+        total_duration = sum(word['note_dur'])
+        word_duration = word['end_time'] - word['start_time']
+        for duration in word['note_dur']:
+            dur = duration * word_duration / total_duration if total_duration > 0 else 0
+            word['note_start'].append(time)
+            time += dur
+            word['note_end'].append(time)
 
     with open(tg_path.replace(f".TextGrid", ".json"), 'w', encoding="utf8") as f:
         json.dump(word_dict_list, f, indent=4, ensure_ascii=False)

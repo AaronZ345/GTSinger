@@ -23,3 +23,8 @@ praat-parselmouth==0.3.3
 jieba
 einops
 chardet
+pyworld==0.2.12
+torchmetrics
+mir_eval
+pretty_midi
+npy_append_array
